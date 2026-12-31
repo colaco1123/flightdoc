@@ -17,4 +17,53 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
-      - run: pytest -q
+      - name: Native decoder is built and selected
+        run: python -c "from flightdoc.formats import bbdecode as bb; assert bb.backend() == 'native', bb.backend()"
+      - name: pytest (C++ decoder)
+        run: pytest -q
+        env:
+          FLIGHTDOC_REQUIRE_NATIVE: "1"
+      - name: pytest (pure-Python fallback forced)
+        if: matrix.python-version == '3.12'
+        run: pytest -q
+        env:
+          FLIGHTDOC_PURE_PYTHON: "1"
+
+  native-core:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++-18]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (ASan + UBSan)
+        run: cmake -S native -B native/build -DCMAKE_CXX_COMPILER=${{ matrix.compiler }} -DBBCORE_SANITIZE=ON
+      - run: cmake --build native/build --parallel
+      - run: ctest --test-dir native/build --output-on-failure
+
+  pure-python-install:
+    # what Pyodide and machines without a C++ compiler get
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: FLIGHTDOC_NO_EXT=1 pip install ".[dev]"
+      - name: Falls back to the Python decoder
+        run: |
+          cd /tmp
+          python -c "from flightdoc.formats import bbdecode as bb; assert not bb.NATIVE_AVAILABLE and bb.backend() == 'python'"
+      - run: pytest -q tests/test_bbdecode.py tests/test_dataflash.py tests/test_bbnative.py
+
+  web-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the Pages site (fails if the flightdoc wheel is not pure Python)
+        run: python web/build_site.py site
+      - run: ls site/wheels | grep -E '^flightdoc-.*-py3-none-any\.whl$'

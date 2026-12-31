@@ -1,0 +1,3 @@
+graft native
+prune native/build
+include setup.py

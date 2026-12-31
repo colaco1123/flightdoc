@@ -18,10 +18,17 @@ corruption on SD cards and flash chips.
 
 The test suite checks this decoder against blackbox_decode output on real
 Betaflight and INAV logs.
+
+The frame loop also exists in C++ (native/src/bbcore.cpp, built as the
+optional extension ``flightdoc.formats._bbcore``). When the extension is
+importable it decodes the frames and this module only parses headers; the
+Python loop below stays the reference and the fallback. Set
+``FLIGHTDOC_PURE_PYTHON=1`` to force the Python path.
 """
 
 from __future__ import annotations
 
+import os
 import struct
 from array import array
 from dataclasses import dataclass, field
@@ -52,6 +59,21 @@ EV_INFLIGHT_ADJ, EV_LOGGING_RESUME, EV_DISARM = 13, 14, 15
 EV_GTUNE_RESULT = 20
 EV_FLIGHT_MODE = 30
 EV_LOG_END = 255
+
+
+try:
+    from . import _bbcore
+except ImportError:  # not compiled (Pyodide, no compiler at install time, ...)
+    _bbcore = None
+
+NATIVE_AVAILABLE = _bbcore is not None
+
+
+def backend() -> str:
+    """Which frame decoder decode_bytes() will use: "native" or "python"."""
+    if _bbcore is None or os.environ.get("FLIGHTDOC_PURE_PYTHON", "") not in ("", "0"):
+        return "python"
+    return "native"
 
 
 class BlackboxError(Exception):
@@ -469,6 +491,12 @@ class _Parser:
         home_idx = (hdef.index("GPS_home[0]"), hdef.index("GPS_home[1]"))
         g_time_idx = gdef.index("time")
 
+        if backend() == "native":
+            native = self._frames_native(s.pos, compiled, it_idx, time_idx, motor0,
+                                         home_idx, g_time_idx)
+            if native is not None:
+                return self._session(*native)
+
         # flat int64 buffer: a list of Python int lists costs ~4x the memory
         rows = array("q")
         nrows = 0
@@ -711,19 +739,86 @@ class _Parser:
                 events.append((data.get("time", max(last_time, 0)), ev, data))
 
         main = np.frombuffer(rows, dtype=np.int64).reshape(nrows, nfields).copy()
+        return self._session(main, slow, gps, events, corrupt, clean_end)
+
+    def _session(self, main, slow, gps, events, corrupt, clean_end) -> BlackboxSession:
         return BlackboxSession(
             index=self.index,
             headers=self.headers,
-            main_names=list(main_names),
+            main_names=list(self.defs["I"].names),
             main=main,
             slow_names=list(self.defs["S"].names),
             slow=slow,
-            gps_names=list(gdef.names),
+            gps_names=list(self.defs["G"].names),
             gps=gps,
             events=events,
             corrupt_frames=corrupt,
             clean_end=clean_end,
         )
+
+    # ------------------------------------------------------------ native path
+    _OP_KINDS = {"inc": 0, "one": 1, "t4": 2, "t3": 3, "t8": 4}
+
+    def _frames_native(self, pos, compiled, it_idx, time_idx, motor0, home_idx, g_time_idx):
+        """Run the frame loop in C++. None means: use the Python loop instead.
+
+        The extension declines (returns None) for layouts it does not
+        reproduce exactly and when a value would leave the int64 range, so
+        the result is always what the Python loop would have produced.
+        """
+        frames = []
+        for k in "IPGHS":
+            if k not in compiled:
+                frames.append(None)
+                continue
+            _, pred, signed, ops = compiled[k]
+            frames.append((pred, signed,
+                           [(self._OP_KINDS[kind], -1 if enc is None else enc, idxs[0], len(idxs))
+                            for kind, idxs, enc in ops]))
+        config = (self.data_version < 2, self.i_interval, self.p_num, self.p_denom,
+                  self.minthrottle, self.motor_low, self.vbatref, it_idx, time_idx, motor0,
+                  home_idx[0], home_idx[1], g_time_idx, frames)
+        try:
+            out = _bbcore.decode_frames(self.data, pos, self.end, config)
+        except (OverflowError, TypeError, ValueError):
+            return None  # a header value the C++ side cannot represent
+        if out is None:
+            return None
+        main_buf, nrows, slow_t, slow_v, gps_t, gps_v, raw_events, corrupt, clean_end = out
+        nfields = len(self.defs["I"].names)
+        main = np.frombuffer(main_buf, dtype=np.int64).reshape(nrows, nfields)
+        slow = _pairs(slow_t, slow_v, len(self.defs["S"].names))
+        gps = _pairs(gps_t, gps_v, len(self.defs["G"].names))
+        events = [(t, ev, _event_data(ev, flag, v)) for t, ev, flag, *v in raw_events]
+        return main, slow, gps, events, corrupt, clean_end
+
+
+def _pairs(times: bytes, values: bytes, width: int) -> List[Tuple[int, List[int]]]:
+    t = np.frombuffer(times, dtype=np.int64)
+    v = np.frombuffer(values, dtype=np.int64).reshape(len(t), width)
+    return list(zip(t.tolist(), v.tolist()))
+
+
+def _event_data(ev: int, flag: int, v: List[int]) -> dict:
+    """Rebuild the dict parse_event() makes, from the C++ event record."""
+    if ev == EV_SYNC_BEEP:
+        return {"time": v[0]}
+    if ev == EV_AUTOTUNE_START:
+        return dict(zip(("phase", "cycle", "p", "i", "d"), v))
+    if ev == EV_AUTOTUNE_RESULT:
+        return dict(zip(("flags", "p", "i", "d"), v))
+    if ev == EV_GTUNE_RESULT:
+        return {"axis": v[0], "gyro_avg": v[1]}
+    if ev == EV_INFLIGHT_ADJ:
+        value = struct.unpack("<f", struct.pack("<I", v[1]))[0] if flag else v[1]
+        return {"function": v[0], "value": value}
+    if ev == EV_LOGGING_RESUME:
+        return {"iteration": v[0], "time": v[1]}
+    if ev == EV_DISARM:
+        return {"reason": v[0]}
+    if ev == EV_FLIGHT_MODE:
+        return {"flags": v[0], "last_flags": v[1]}
+    return {}  # EV_AUTOTUNE_TARGETS, EV_LOG_END
 
 
 def decode_bytes(data: bytes) -> List[BlackboxSession]:
