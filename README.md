@@ -75,8 +75,41 @@ When two findings explain each other, the root cause gets the credit: if the EKF
 The decoders are written from the format specifications, with no firmware tooling needed:
 
 - **DataFlash** (ArduPilot): one pass to index messages, then numpy pulls each message type out in bulk. Cross-checked against [pymavlink](https://github.com/ArduPilot/pymavlink).
-- **Blackbox** (Betaflight, INAV, EmuFlight, Cleanflight): a pure-Python implementation of the frame format (all predictors and encodings, including the tagged group encodings and Elias codes). Decoded values match the reference `blackbox_decode` exactly on every real test log. It also handles two things the reference decoder gets wrong: Betaflight 4.x's `P interval:8` header style, and INAV's flight-mode event, which the INAV fork of the tool does not know and therefore drops the frames that follow.
+- **Blackbox** (Betaflight, INAV, EmuFlight, Cleanflight): a Python implementation of the frame format (all predictors and encodings, including the tagged group encodings and Elias codes). Decoded values match the reference `blackbox_decode` exactly on every real test log. It also handles two things the reference decoder gets wrong: Betaflight 4.x's `P interval:8` header style, and INAV's flight-mode event, which the INAV fork of the tool does not know and therefore drops the frames that follow. The frame loop also has a C++ version that is used when it was compiled at install time (see [Native blackbox decoder](#native-blackbox-decoder)).
 - **ULog** (PX4): read with [pyulog](https://github.com/PX4/pyulog), with handling for topics and fields that were renamed between releases.
+
+## Native blackbox decoder
+
+Blackbox logs are a stream of variable-length frames (zig-zag varints, tagged group encodings, Elias codes, predictors against the previous two frames), and decoding them one field at a time is the slowest part of loading a Betaflight or INAV log in Python. The frame loop is therefore also written in C++17 in [`native/`](native):
+
+- [`native/src/bbcore.cpp`](native/src/bbcore.cpp): the decoder core, a plain C++ library with no Python dependency. It is a direct port of the loop in [`bbdecode.py`](flightdoc/formats/bbdecode.py), including its corruption recovery, frame-length and timestamp checks, and the C-style rounding of the averaging predictor.
+- [`native/python/bbcore_module.cpp`](native/python/bbcore_module.cpp): a thin CPython C API binding, built by `setup.py` as the optional extension `flightdoc.formats._bbcore`.
+
+Header parsing stays in Python. When the extension imports, `decode_bytes()` hands it the compiled field layout and the frame bytes; otherwise, or when `FLIGHTDOC_PURE_PYTHON=1` is set, the Python loop runs. The Python decoder remains the reference: integer results are bit-exact, and wherever an int64 could overflow (Python integers cannot) or a header describes a layout the Python code would treat differently, the C++ side declines and that session is decoded in Python. `bbdecode.backend()` reports which path is active.
+
+The extension is declared with `optional=True`, so `pip install` on a machine without a C++ compiler still succeeds and falls back to Python. Set `FLIGHTDOC_NO_EXT=1` to skip it and build a pure-Python wheel; the web build does this because Pyodide's micropip only loads `py3-none-any` wheels.
+
+Build and test:
+
+```
+python setup.py build_ext --inplace        # or: pip install -e ".[dev]"
+pytest tests/test_bbnative.py              # C++ vs Python parity
+cmake -S native -B native/build && cmake --build native/build
+ctest --test-dir native/build --output-on-failure
+```
+
+`tests/test_bbnative.py` decodes the same bytes with both backends and compares main frames, slow and GPS frames, events, corrupt-frame counts and the end-of-log flag on the four logs in `tests/data/blackbox`, on randomly damaged copies of them, and on synthetic logs whose headers use every predictor and encoding. The ctest suite covers the stream readers and frame rules directly and runs under AddressSanitizer and UBSan in CI.
+
+Speed, measured with [`native/bench.py`](native/bench.py) (best of 3 wall-clock runs, Python 3.13, 4-core 2.6 GHz Xeon VM, GCC 13 `-O2`):
+
+| log | MB | main frames | Python | C++ | speedup |
+|---|---:|---:|---:|---:|---:|
+| LOG00037.BFL | 0.51 | 16774 | 0.580 s | 0.0087 s | 67x |
+| btfl_001.bbl | 0.66 | 24991 | 0.841 s | 0.0131 s | 64x |
+| crashing-LOG00002.BFL | 4.41 | 171630 | 5.056 s | 0.0906 s | 56x |
+| inav-LOG00004-first3MB.TXT | 3.15 | 42923 | 3.386 s | 0.0474 s | 71x |
+
+The same script times the whole loader (`flightdoc.formats.load()`, which also gunzips the file and builds the `Flight` objects): 4.61 s to 0.175 s for `crashing-LOG00002.BFL`, and 3.09 s to 0.082 s for the INAV log.
 
 ## Validation
 
@@ -140,7 +173,7 @@ You can save the raw log as well as the report. The protocol code is [`web/fc.js
 
 ## The web version
 
-[`web/`](web) is a static page that runs the same package in the browser with [Pyodide](https://pyodide.org). A worker loads Python, numpy, pandas, scipy and matplotlib from the Pyodide CDN, installs the flightdoc and pyulog wheels served next to the page, and renders the same HTML report. The [`web app`](.github/workflows/pages.yml) workflow rebuilds and deploys it to GitHub Pages on every push. To run it locally:
+[`web/`](web) is a static page that runs the same package in the browser with [Pyodide](https://pyodide.org). A worker loads Python, numpy, pandas, scipy and matplotlib from the Pyodide CDN, installs the flightdoc and pyulog wheels served next to the page, and renders the same HTML report. The flightdoc wheel for the page is built without the C++ extension, so the browser uses the Python blackbox decoder. The [`web app`](.github/workflows/pages.yml) workflow rebuilds and deploys it to GitHub Pages on every push. To run it locally:
 
 ```
 python web/build_site.py site

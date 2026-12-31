@@ -30,7 +30,13 @@ def main(out):
     wheels = os.path.join(out, "wheels")
     os.makedirs(wheels, exist_ok=True)
     pip = [sys.executable, "-m", "pip"]
-    subprocess.run(pip + ["wheel", "--no-deps", "-q", "-w", wheels, root], check=True)
+    # Pyodide's micropip only loads pure-Python wheels, so leave out the
+    # optional C++ decoder (see setup.py); bbdecode.py falls back to Python.
+    env = dict(os.environ, FLIGHTDOC_NO_EXT="1")
+    subprocess.run(pip + ["wheel", "--no-deps", "-q", "-w", wheels, root], check=True, env=env)
+    for whl in glob.glob(os.path.join(wheels, "flightdoc-*.whl")):
+        if not whl.endswith("-py3-none-any.whl"):
+            sys.exit(f"{os.path.basename(whl)} is not a pure-Python wheel; micropip cannot load it")
     subprocess.run(pip + ["download", "--no-deps", "-q", "--only-binary=:all:", "-d", wheels, "pyulog"],
                    check=True)
     found = sorted(os.path.basename(p) for p in glob.glob(os.path.join(wheels, "*.whl")))

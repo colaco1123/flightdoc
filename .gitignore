@@ -10,3 +10,6 @@ dist/
 !web/index.html
 /reports/
 /site/
+*.so
+*.pyd
+/native/build/
